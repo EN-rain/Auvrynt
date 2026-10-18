@@ -167,6 +167,7 @@ function formHtml(params: {
       .privilege-note strong { color: #f5d0fe; }
       .security-note { display: flex; gap: 7px; margin: 10px 0 0; color: #a78bfa; font-size: 11px; line-height: 1.35; }
       .submit-status { min-height: 16px; margin: 8px 0 0; color: #c4b5fd; font-size: 11px; line-height: 1.35; }
+      .redirect-link { color: var(--auvrynt-accent-soft); text-decoration: underline; margin-left: 6px; }
       .security-note::before { content: "✓"; color: var(--auvrynt-accent); font-weight: 800; }
       @media (max-width: 620px) { body { align-items: flex-start; } .form-panel { padding: 14px 18px; } .scope-list li { min-width: 100%; } }
       @media (max-height: 680px) { .brand-icon { width: 40px; height: 40px; margin-bottom: 8px; } .intro, .client-badge, .scope-list { margin-bottom: 8px; } .scope-list li { font-size: 10px; padding: 0; } .form-panel h2 { font-size: 26px; } }
@@ -209,17 +210,67 @@ ${hiddenFields}
       (function() {
         var form = document.getElementById('authorization-form');
         var status = document.getElementById('approval-status');
-        if (form && status) {
-          form.addEventListener('submit', function(event) {
-            if (event.submitter && event.submitter.name === 'denied') return;
-            var approve = form.querySelector('.btn-approve');
-            if (approve) {
-              approve.textContent = 'Approving...';
-              approve.setAttribute('aria-busy', 'true');
+        if (!form || !status) return;
+
+        form.addEventListener('submit', function(event) {
+          if (event.submitter && event.submitter.name === 'denied') return;
+          event.preventDefault();
+
+          var approve = form.querySelector('.btn-approve');
+          var tokenInput = document.getElementById('owner_token');
+          if (approve) {
+            approve.textContent = 'Approving...';
+            approve.setAttribute('aria-busy', 'true');
+            approve.disabled = true;
+          }
+          status.style.color = '#c4b5fd';
+          status.textContent = 'Approving connection and returning to your web agent...';
+
+          var body = new URLSearchParams(new FormData(form)).toString();
+          fetch(form.action, {
+            method: 'POST',
+            headers: {
+              'Accept': 'application/json',
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: body,
+          })
+          .then(function(resp) {
+            return resp.json().then(function(data) {
+              return { ok: resp.ok, status: resp.status, data: data };
+            }).catch(function() {
+              return { ok: resp.ok, status: resp.status, data: {} };
+            });
+          })
+          .then(function(result) {
+            if (result.ok && result.data && result.data.redirect_url) {
+              status.textContent = 'Approval complete. Redirecting to your web agent...';
+              var link = document.createElement('a');
+              link.href = result.data.redirect_url;
+              link.className = 'redirect-link';
+              link.textContent = 'Click here if not redirected automatically.';
+              status.appendChild(document.createTextNode(' '));
+              status.appendChild(link);
+              window.location.href = result.data.redirect_url;
+            } else {
+              var errorMsg = (result.data && result.data.error) ? result.data.error : 'Authorization failed.';
+              status.textContent = errorMsg;
+              status.style.color = 'var(--auvrynt-danger)';
+              if (approve) {
+                approve.textContent = 'Approve connection';
+                approve.removeAttribute('aria-busy');
+                approve.disabled = false;
+              }
+              if (tokenInput) {
+                tokenInput.focus();
+                tokenInput.select();
+              }
             }
-            status.textContent = 'Approval submitted. Returning to your web agent...';
+          })
+          .catch(function() {
+            form.submit();
           });
-        }
+        });
       })();
     </script>
   </body>
@@ -270,7 +321,7 @@ function setAuthorizationSecurityHeaders(res: Response, nonce: string, redirectU
   } catch {
     redirectOrigin = undefined;
   }
-  const formAction = ["'self'", redirectOrigin].filter(Boolean).join(" ");
+  const formAction = ["'self'", redirectOrigin, "https:"].filter(Boolean).join(" ");
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -279,7 +330,7 @@ function setAuthorizationSecurityHeaders(res: Response, nonce: string, redirectU
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
   res.setHeader(
     "Content-Security-Policy",
-    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
   );
 }
 
@@ -474,8 +525,13 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       throw new AccessDeniedError("Authorization denied by user");
     }
 
+    const wantsJson = Boolean(req.headers?.accept?.includes("application/json"));
     const providedToken = String(req.body?.owner_token ?? "");
     if (!safeEquals(providedToken, this.config.ownerToken)) {
+      if (wantsJson) {
+        res.status(401).json({ error: "The owner token was not accepted." });
+        return;
+      }
       sendAuthorizationForm(res, {
         error: "The owner token was not accepted.",
         clientName: client.client_name ?? client.client_id,
@@ -508,6 +564,10 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const redirectUrl = new URL(params.redirectUri);
     redirectUrl.searchParams.set("code", code);
     if (params.state !== undefined) redirectUrl.searchParams.set("state", params.state);
+    if (wantsJson) {
+      res.status(200).json({ redirect_url: redirectUrl.href });
+      return;
+    }
     res.redirect(302, redirectUrl.href);
   }
 

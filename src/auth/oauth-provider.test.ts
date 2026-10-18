@@ -152,6 +152,56 @@ try {
   assert.ok(staticGemini);
   assert.equal(staticGemini.client_id, "static-gemini-client");
   assert.equal(staticGemini.client_secret, "gemini-secret-123");
+
+  // Test JSON response on successful authorization (used by web UI for direct top-level redirect)
+  let jsonResponseStatus = 0;
+  let jsonResponseBody: any = null;
+  await geminiProvider.authorize(staticGemini, {
+    redirectUri: "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-109752885578851795204-mcp_auvrynt_dpdns_org",
+    codeChallenge: "test-challenge-gemini",
+    scopes: ["auvrynt:read"],
+    state: "test-state-gemini",
+  }, {
+    req: {
+      method: "POST",
+      headers: { accept: "application/json" },
+      body: { owner_token: config.ownerToken },
+    },
+    status: (s: number) => {
+      jsonResponseStatus = s;
+      return {
+        json: (b: any) => { jsonResponseBody = b; },
+      };
+    },
+  } as any);
+  assert.equal(jsonResponseStatus, 200);
+  assert.ok(jsonResponseBody?.redirect_url);
+  assert.match(jsonResponseBody.redirect_url, /oauth-redirect\.googleusercontent\.com/);
+  assert.match(jsonResponseBody.redirect_url, /code=/);
+
+  // Test JSON response on invalid owner token
+  let errorResponseStatus = 0;
+  let errorResponseBody: any = null;
+  await geminiProvider.authorize(staticGemini, {
+    redirectUri: "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-109752885578851795204-mcp_auvrynt_dpdns_org",
+    codeChallenge: "test-challenge-gemini-bad",
+    scopes: ["auvrynt:read"],
+    state: "test-state-gemini-bad",
+  }, {
+    req: {
+      method: "POST",
+      headers: { accept: "application/json" },
+      body: { owner_token: "wrong-owner-token" },
+    },
+    status: (s: number) => {
+      errorResponseStatus = s;
+      return {
+        json: (b: any) => { errorResponseBody = b; },
+      };
+    },
+  } as any);
+  assert.equal(errorResponseStatus, 401);
+  assert.deepEqual(errorResponseBody, { error: "The owner token was not accepted." });
 } finally {
   await rm(stateDir, { recursive: true, force: true });
 }
