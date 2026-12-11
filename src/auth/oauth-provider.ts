@@ -1,7 +1,7 @@
 import { timingSafeEqual, randomBytes, randomUUID, createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Request, Response } from "express";
+import express, { type Application, type Request, type Response } from "express";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import { AccessDeniedError, InvalidGrantError, InvalidRequestError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -15,6 +15,7 @@ import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextpro
 import type { LoggingConfig } from "../logger.js";
 import { logEvent } from "../logger.js";
 import { AUVRYNT_THEME_CSS } from "../ui/brand-theme.js";
+import { GEMINI_CALLBACK, GOOGLE_OWNER_ROUTE, GoogleOwnerLogin, type GoogleOwnerLoginConfig } from "./google-owner-login.js";
 
 export interface OAuthStaticClientConfig {
   clientId: string;
@@ -30,6 +31,10 @@ export interface OAuthConfig {
   scopes: string[];
   allowedRedirectHosts: string[];
   staticClients?: OAuthStaticClientConfig[];
+  /** Diagnostic option only, independently checked against the registered client's exact URI. */
+  authorizationResponseIssuer?: string;
+  nativeConsentRedirect?: { clientId: string; redirectUri: string; authorizationResponseIssuer?: string; cleanAddressBar?: boolean };
+  googleOwnerLogin?: GoogleOwnerLoginConfig;
   logging?: LoggingConfig;
 }
 
@@ -37,6 +42,7 @@ interface AuthorizationCodeRecord {
   clientId: string;
   params: AuthorizationParams;
   expiresAtMs: number;
+  scopePinned?: true;
 }
 
 interface AccessTokenRecord {
@@ -44,6 +50,7 @@ interface AccessTokenRecord {
   scopes: string[];
   expiresAt: number;
   resource?: URL;
+  scopePinned?: true;
 }
 
 interface RefreshTokenRecord {
@@ -51,6 +58,7 @@ interface RefreshTokenRecord {
   scopes: string[];
   expiresAt: number;
   resource?: URL;
+  scopePinned?: true;
 }
 
 interface PersistedOAuthState {
@@ -97,6 +105,10 @@ function formHtml(params: {
   resource?: URL;
   fields: Record<string, string | undefined>;
   nonce: string;
+  nativeConsentRedirect?: boolean;
+  cleanConsentAddressBar?: boolean;
+  googleOwnerStart?: boolean;
+  googleOwnerReview?: boolean;
 }): string {
   const scopeDescriptions: Record<string, string> = {
     "auvrynt:read": "Inspect files, search, and perform read-only project analysis",
@@ -161,6 +173,8 @@ function formHtml(params: {
       .button-group button { flex: 1; min-height: 42px; border-radius: 7px; padding: 10px 12px; font: inherit; font-size: 13px; font-weight: 750; cursor: pointer; }
       .button-group button:focus-visible { outline: 2px solid var(--auvrynt-accent); outline-offset: 2px; }
       .btn-approve { border: 1px solid var(--auvrynt-accent); color: var(--auvrynt-surface); background: linear-gradient(135deg, var(--auvrynt-accent-soft), var(--auvrynt-accent)); }
+      .google-owner-option { margin-top: 8px; }
+      .google-owner-option button { width: 100%; }
       .btn-deny { border: 1px solid rgba(216,180,254,.35); color: #f3e8ff; background: transparent; }
       .error { display: block; margin: 0 0 10px; color: var(--auvrynt-danger); font-size: 12px; line-height: 1.35; }
       .privilege-note { margin: -2px 0 10px; color: #e9d5ff; font-size: 11px; line-height: 1.35; }
@@ -180,7 +194,7 @@ function formHtml(params: {
         <img class="brand-icon" src="/brand-assets/auvrynt-icon.png" alt="Auvrynt" width="64" height="64" />
         <p class="eyebrow">Secure handshake</p>
         <h2 id="authorize-title">Approve this connection</h2>
-        <p class="intro">Review what the web agent can do in your workspace, then confirm with your local owner token.</p>
+        <p class="intro">${params.googleOwnerReview ? "Google verified the configured owner. Review the requested permissions before approving this connection." : "Review what the web agent can do in your workspace, then confirm with your local owner token."}</p>
         ${error}
         <div class="client-badge">${htmlEscape(params.clientName)}</div>
         <p class="section-label">Requested permissions</p>
@@ -188,6 +202,13 @@ function formHtml(params: {
           ${scopeItems}
         </ul>
         ${privilegeNote}
+        ${params.googleOwnerReview ? `
+        <form method="post" action="${GOOGLE_OWNER_ROUTE}/review">
+          <div class="button-group">
+            <button type="submit" name="intent" value="deny" class="btn-deny">Deny request</button>
+            <button type="submit" name="intent" value="approve" class="btn-approve">Approve connection</button>
+          </div>
+        </form>` : `
         <form id="authorization-form" method="post" action="/authorize" aria-describedby="token-desc">
           <div class="token-group">
             <label for="owner_token">Local owner token</label>
@@ -198,15 +219,30 @@ function formHtml(params: {
           </div>
 ${hiddenFields}
           <div class="button-group">
+            <!-- HTML Enter selects the first submit button; never make Deny the implicit action. -->
+            <button type="submit" hidden inert tabindex="-1"></button>
             <button type="submit" name="denied" value="true" class="btn-deny" formnovalidate>Deny request</button>
             <button type="submit" class="btn-approve">Approve connection</button>
           </div>
           <p id="approval-status" class="submit-status" role="status" aria-live="polite"></p>
         </form>
-        <p class="security-note">Your owner token is validated locally. It is never sent to the web agent, stored in cookies, or written to logs.</p>
+        <p class="security-note">Your owner token is validated locally. It is never sent to the web agent, stored in cookies, or written to logs.</p>`}
+        ${params.googleOwnerStart ? `<form class="google-owner-option" method="post" action="/authorize">
+${hiddenFields}
+          <div class="button-group"><button type="submit" name="google_owner_start" value="1" class="btn-deny">Sign in with Google</button></div>
+        </form>` : ""}
       </section>
     </main>
-    <script nonce="${htmlEscape(params.nonce)}">
+    ${params.cleanConsentAddressBar ? `<script nonce="${htmlEscape(params.nonce)}">
+      try {
+        if (window.location.pathname === "/authorize" && window.location.search) {
+          window.history.replaceState(window.history.state, "", "/authorize");
+        }
+      } catch (_) {
+        // Leave the normal form usable if the browser refuses the optional cleanup.
+      }
+    </script>` : ""}
+    ${params.nativeConsentRedirect ? "" : `<script nonce="${htmlEscape(params.nonce)}">
       (function() {
         var form = document.getElementById('authorization-form');
         var status = document.getElementById('approval-status');
@@ -272,7 +308,7 @@ ${hiddenFields}
           });
         });
       })();
-    </script>
+    </script>`}
   </body>
 </html>`;
 }
@@ -314,14 +350,16 @@ function authorizationNonce(): string {
   return randomBytes(18).toString("base64url");
 }
 
-function setAuthorizationSecurityHeaders(res: Response, nonce: string, redirectUri?: string): void {
+function setAuthorizationSecurityHeaders(
+  res: Response, nonce: string, redirectUri?: string, exactFormOrigins?: string[],
+): void {
   let redirectOrigin: string | undefined;
   try {
     redirectOrigin = redirectUri ? new URL(redirectUri).origin : undefined;
   } catch {
     redirectOrigin = undefined;
   }
-  const formAction = ["'self'", redirectOrigin, "https:"].filter(Boolean).join(" ");
+  const formAction = ["'self'", ...(exactFormOrigins ?? [redirectOrigin, "https:"])].filter(Boolean).join(" ");
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -340,7 +378,12 @@ function sendAuthorizationForm(
   status: number,
 ): void {
   const nonce = authorizationNonce();
-  setAuthorizationSecurityHeaders(res, nonce, params.fields.redirect_uri);
+  const exactFormOrigins = params.googleOwnerStart ? ["https://accounts.google.com", new URL(GEMINI_CALLBACK).origin] :
+    params.googleOwnerReview ? [new URL(GEMINI_CALLBACK).origin] : undefined;
+  setAuthorizationSecurityHeaders(res, nonce, params.fields.redirect_uri, exactFormOrigins);
+  // Chromium's native form POST otherwise sends Origin: null under no-referrer.
+  // These selected documents expose only HTTPS origin, never state or query.
+  if (exactFormOrigins) res.setHeader("Referrer-Policy", "origin");
   res.status(status).setHeader("Content-Type", "text/html; charset=utf-8");
   res.send(formHtml({ ...params, nonce }));
 }
@@ -430,13 +473,17 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   private readonly refreshTokens = new Map<string, RefreshTokenRecord>();
   private readonly resourceServerUrl: URL;
   private readonly stateFile?: string;
+  private readonly googleOwner?: GoogleOwnerLogin;
 
   constructor(
     private readonly config: OAuthConfig,
     resourceServerUrl: URL,
     stateFile?: string,
+    googleOwnerFetch?: typeof fetch,
+    googleOwnerClock?: () => number,
   ) {
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
+    if (config.googleOwnerLogin) this.googleOwner = new GoogleOwnerLogin(config.googleOwnerLogin, googleOwnerFetch, googleOwnerClock);
     this.stateFile = stateFile;
     const persisted = this.loadState();
     const staticClients: OAuthClientInformationFull[] = (config.staticClients ?? []).map((sc) => ({
@@ -496,6 +543,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
     params = { ...params, resource: requestedResource };
     const effectiveScopes = (params.scopes ?? []).filter((s) => s.trim().length > 0);
+    const explicitScopes = effectiveScopes.length > 0;
     if (!requestedScopesAllowed(effectiveScopes, this.config.scopes)) {
       throw new InvalidRequestError("Requested scope is not supported");
     }
@@ -505,6 +553,26 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     };
 
     const req = res.req as Request;
+    const configured = this.config.nativeConsentRedirect;
+    const nativeConsentRedirect = configured !== undefined &&
+      configured.clientId === client.client_id &&
+      configured.redirectUri === params.redirectUri &&
+      client.redirect_uris.includes(params.redirectUri);
+    const googleEligible = explicitScopes && this.canUseGoogleOwner(client, params);
+    if (req.method === "POST" && req.body?.google_owner_start !== undefined) {
+      setAuthorizationSecurityHeaders(res, authorizationNonce());
+      if (req.body.google_owner_start !== "1" || req.body.denied !== undefined ||
+          req.body.owner_token !== undefined || req.query.error !== undefined || !googleEligible || !this.googleOwner?.sameOrigin(req)) {
+        res.status(403).type("text").send("Google owner sign-in is unavailable for this request.");
+        return;
+      }
+      try {
+        this.googleOwner.start({ clientId: client.client_id, params }, res);
+      } catch {
+        res.status(429).type("text").send("Google owner sign-in is busy. Start a fresh connection later.");
+      }
+      return;
+    }
     const queryError = req.query?.error as string | undefined;
 
     if (queryError === "access_denied") {
@@ -517,6 +585,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         scopes: params.scopes ?? this.config.scopes,
         resource: params.resource,
         fields: authorizationFormFields(client, params),
+        nativeConsentRedirect,
+        cleanConsentAddressBar: nativeConsentRedirect && configured.cleanAddressBar === true,
+        googleOwnerStart: googleEligible,
       }, 200);
       return;
     }
@@ -525,7 +596,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       throw new AccessDeniedError("Authorization denied by user");
     }
 
-    const wantsJson = Boolean(req.headers?.accept?.includes("application/json"));
+    const wantsJson = !nativeConsentRedirect && Boolean(req.headers?.accept?.includes("application/json"));
     const providedToken = String(req.body?.owner_token ?? "");
     if (!safeEquals(providedToken, this.config.ownerToken)) {
       if (wantsJson) {
@@ -538,10 +609,71 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         scopes: params.scopes ?? this.config.scopes,
         resource: params.resource,
         fields: authorizationFormFields(client, params),
+        nativeConsentRedirect,
       }, 401);
       return;
     }
 
+    this.completeAuthorization(client, params, res, wantsJson, nativeConsentRedirect);
+  }
+
+  private canUseGoogleOwner(client: OAuthClientInformationFull, params: AuthorizationParams): boolean {
+    const now = Math.floor(Date.now() / 1000);
+    return !!(this.googleOwner && client.client_id === this.googleOwner.config.clientId &&
+      client.client_secret && (client.token_endpoint_auth_method === "client_secret_post" ||
+        client.token_endpoint_auth_method === "client_secret_basic") &&
+      (client.client_secret_expires_at === undefined || client.client_secret_expires_at === 0 ||
+        client.client_secret_expires_at > now) &&
+      client.redirect_uris.includes(GEMINI_CALLBACK) && this.googleOwner.accepts(params) &&
+      params.resource?.href === this.resourceServerUrl.href && params.scopes?.every(scope => this.config.scopes.includes(scope)));
+  }
+
+  registerGoogleOwnerRoutes(app: Pick<Application, "get" | "post">): void {
+    const google = this.googleOwner;
+    if (!google) return;
+    const fail = (res: Response) => res.status(403).type("text").send("Google owner sign-in could not be verified. Start a fresh Auvrynt connection.");
+    app.get(GOOGLE_OWNER_ROUTE + "/callback", async (req: Request, res: Response) => {
+      setAuthorizationSecurityHeaders(res, authorizationNonce());
+      try { await google.finish(req, res); } catch { fail(res); }
+    });
+    app.get(GOOGLE_OWNER_ROUTE + "/review", async (req: Request, res: Response) => {
+      setAuthorizationSecurityHeaders(res, authorizationNonce());
+      const record = google.review(req, res, false);
+      if (!record) { fail(res); return; }
+      const client = await this.clientsStore.getClient(record.clientId);
+      if (!client || !this.canUseGoogleOwner(client, record.params)) { fail(res); return; }
+      sendAuthorizationForm(res, {
+        clientName: client.client_name ?? client.client_id,
+        scopes: record.params.scopes!,
+        resource: record.params.resource,
+        fields: {}, nativeConsentRedirect: true, googleOwnerReview: true,
+      }, 200);
+    });
+    app.post(GOOGLE_OWNER_ROUTE + "/review", express.urlencoded({ extended: false, limit: "1kb" }), async (req: Request, res: Response) => {
+      setAuthorizationSecurityHeaders(res, authorizationNonce());
+      if (!google.sameOrigin(req) || (req.body?.intent !== "approve" && req.body?.intent !== "deny")) { fail(res); return; }
+      const record = google.review(req, res, true);
+      if (!record) { fail(res); return; }
+      const client = await this.clientsStore.getClient(record.clientId);
+      if (!client || !this.canUseGoogleOwner(client, record.params)) { fail(res); return; }
+      if (req.body.intent === "deny") {
+        const destination = new URL(record.params.redirectUri);
+        destination.searchParams.set("error", "access_denied");
+        destination.searchParams.set("state", record.params.state!);
+        if (this.config.authorizationResponseIssuer) destination.searchParams.set("iss", this.config.authorizationResponseIssuer);
+        res.redirect(303, destination.href);
+        return;
+      }
+      try {
+        this.completeAuthorization(client, record.params, res, false, true, true);
+      } catch { fail(res); }
+    });
+  }
+
+  private completeAuthorization(
+    client: OAuthClientInformationFull, params: AuthorizationParams, res: Response,
+    wantsJson: boolean, nativeConsentRedirect: boolean, scopePinned?: true,
+  ): void {
     this.pruneExpired();
     if (this.codes.size >= MAX_AUTHORIZATION_CODES) {
       throw new InvalidRequestError("Too many pending authorization requests. Try again after older requests expire.");
@@ -551,6 +683,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       clientId: client.client_id,
       params,
       expiresAtMs: Date.now() + CODE_TTL_MS,
+      scopePinned,
     });
     this.persistState();
     if (this.config.logging) {
@@ -564,11 +697,20 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const redirectUrl = new URL(params.redirectUri);
     redirectUrl.searchParams.set("code", code);
     if (params.state !== undefined) redirectUrl.searchParams.set("state", params.state);
+    const native = this.config.nativeConsentRedirect;
+    const issuer = this.config.authorizationResponseIssuer ??
+      (nativeConsentRedirect && native?.clientId === client.client_id && native?.redirectUri === params.redirectUri
+        ? native.authorizationResponseIssuer : undefined);
+    if (issuer) redirectUrl.searchParams.set("iss", issuer);
     if (wantsJson) {
       res.status(200).json({ redirect_url: redirectUrl.href });
       return;
     }
-    res.redirect(302, redirectUrl.href);
+    if (nativeConsentRedirect) {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+    }
+    res.redirect(nativeConsentRedirect ? 303 : 302, redirectUrl.href);
   }
 
   async challengeForAuthorizationCode(
@@ -595,7 +737,10 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     this.codes.delete(authorizationCode);
-    const tokens = this.issueTokens(client.client_id, record.params.scopes ?? this.config.scopes, record.params.resource);
+    if (record.scopePinned && !requestedScopesAllowed(record.params.scopes ?? [], this.config.scopes)) {
+      throw new InvalidGrantError("Approved permissions are no longer available");
+    }
+    const tokens = this.issueTokens(client.client_id, record.params.scopes ?? this.config.scopes, record.params.resource, record.scopePinned);
     this.persistState();
     return tokens;
   }
@@ -620,7 +765,10 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     this.refreshTokens.delete(hashToken(refreshToken));
-    const tokens = this.issueTokens(client.client_id, requestedScopes, resource ?? record.resource);
+    if (record.scopePinned && !requestedScopesAllowed(requestedScopes, this.config.scopes)) {
+      throw new InvalidGrantError("Approved permissions are no longer available");
+    }
+    const tokens = this.issueTokens(client.client_id, requestedScopes, resource ?? record.resource, record.scopePinned);
     this.persistState();
     return tokens;
   }
@@ -643,7 +791,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     const record = this.accessTokens.get(hashToken(token));
-    if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {
+    if (!record || record.expiresAt < Math.floor(Date.now() / 1000) ||
+        (record.scopePinned && !requestedScopesAllowed(record.scopes, this.config.scopes))) {
       throw new InvalidTokenError("Invalid or expired access token");
     }
 
@@ -667,6 +816,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
 
     let updated = 0;
     const extend = (record: AccessTokenRecord | RefreshTokenRecord): void => {
+      if (record.scopePinned) return;
       const next = Array.from(new Set([...record.scopes, ...allowed]));
       if (next.length === record.scopes.length) return;
       record.scopes = next;
@@ -722,7 +872,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     return false;
   }
 
-  private issueTokens(clientId: string, scopes: string[], resource?: URL): OAuthTokens {
+  private issueTokens(clientId: string, scopes: string[], resource?: URL, scopePinned?: true): OAuthTokens {
     this.pruneExpired();
     if (this.accessTokens.size >= MAX_ACCESS_TOKENS || this.refreshTokens.size >= MAX_REFRESH_TOKENS) {
       throw new InvalidGrantError("OAuth token capacity reached. Revoke stale clients or restart Auvrynt.");
@@ -739,12 +889,14 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       scopes,
       expiresAt: accessExpiresAt,
       resource,
+      scopePinned,
     });
     this.refreshTokens.set(hashToken(refreshToken), {
       clientId,
       scopes,
       expiresAt: refreshExpiresAt,
       resource,
+      scopePinned,
     });
 
     return {

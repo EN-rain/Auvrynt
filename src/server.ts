@@ -2,10 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
-import {
-  getOAuthProtectedResourceMetadataUrl,
-  mcpAuthRouter,
-} from "@modelcontextprotocol/sdk/server/auth/router.js";
+import { getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -74,6 +71,7 @@ import {
   workspaceAppHtml,
 } from "./server/ui-assets.js";
 import { registerOAuthRateLimits, registerOAuthTokenBasicAuth, registerStaticAssets } from "./server/http-server-bootstrap.js";
+import { mountMcpOAuthRoutes } from "./server/oauth-metadata-routing.js";
 import { registerDashboardRoutes } from "./server/dashboard-routes.js";
 import { executeWorkspaceRootsUpdate } from "./server/workspace-roots-update.js";
 import { JobsStore } from "./jobs/store.js"; import { FacebookOAuthManager } from "./jobs/integrations/facebook/facebook-oauth.js";
@@ -99,6 +97,18 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 export function createServer(config = loadConfig()): RunningServer {
+  // A one-shot launcher supplies Google owner enrollment settings only to this process.
+  // The checked config now holds them; never pass them along to MCP-launched child tools.
+  if (config.oauth.googleOwnerLogin) {
+    for (const key of [
+      "AUVRYNT_OAUTH_GOOGLE_OWNER_ENABLED",
+      "AUVRYNT_OAUTH_GOOGLE_OWNER_FOR_CLIENT",
+      "AUVRYNT_OAUTH_GOOGLE_OWNER_CLIENT_ID",
+      "AUVRYNT_OAUTH_GOOGLE_OWNER_CLIENT_SECRET",
+      "AUVRYNT_OAUTH_GOOGLE_OWNER_SUBJECT",
+      "AUVRYNT_OAUTH_GOOGLE_OWNER_SCOPES",
+    ]) delete process.env[key];
+  }
   const allowedHosts = config.allowedHosts.includes("*") ? ["*"] : Array.from(new Set([config.host, ...config.allowedHosts]));
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const dashboardControlToken = randomBytes(32).toString("base64url");
@@ -186,22 +196,20 @@ export function createServer(config = loadConfig()): RunningServer {
   });
   registerOAuthRateLimits(app);
   registerOAuthTokenBasicAuth(app);
-  app.use("/.well-known/openid-configuration", (req, _res, next) => { req.url = "/.well-known/oauth-authorization-server"; next(); });
-  app.use(
-    mcpAuthRouter({
-      provider: oauthProvider,
-      issuerUrl: new URL(config.publicBaseUrl),
-      baseUrl: new URL(config.publicBaseUrl),
-      resourceServerUrl,
-      scopesSupported: config.oauth.scopes,
-      resourceName: "Auvrynt",
-      // Auvrynt applies its own rate limit above; disable SDK's duplicate limiter.
-      clientRegistrationOptions: { rateLimit: false },
-      authorizationOptions: { rateLimit: false },
-      tokenOptions: { rateLimit: false },
-      revocationOptions: { rateLimit: false },
-    }),
-  );
+  oauthProvider.registerGoogleOwnerRoutes(app);
+  mountMcpOAuthRoutes(app, {
+    provider: oauthProvider,
+    issuerUrl: new URL(config.publicBaseUrl),
+    baseUrl: new URL(config.publicBaseUrl),
+    resourceServerUrl,
+    scopesSupported: config.oauth.scopes,
+    resourceName: "Auvrynt",
+    // Auvrynt applies its own rate limit above; disable SDK's duplicate limiter.
+    clientRegistrationOptions: { rateLimit: false },
+    authorizationOptions: { rateLimit: false },
+    tokenOptions: { rateLimit: false },
+    revocationOptions: { rateLimit: false },
+  }, config.oauth.authorizationResponseIssuer);
   registerStaticAssets(app);
   const dashboardSnapshot = () => ({
     ready: acceptingRequests, sessions: sessionRegistry.connectedCount(), activeToolCalls,

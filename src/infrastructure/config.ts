@@ -426,7 +426,21 @@ function parseOAuthConfig(
       "127.0.0.1",
     ]),
     staticClients: parseStaticClients(env),
+    nativeConsentRedirect: parseNativeConsentRedirect(env),
   };
+}
+
+function parseNativeConsentRedirect(env: Record<string, string | undefined>): OAuthConfig["nativeConsentRedirect"] {
+  const clientId = env.AUVRYNT_OAUTH_NATIVE_CONSENT_CLIENT_ID?.trim();
+  const redirectUri = env.AUVRYNT_OAUTH_NATIVE_CONSENT_REDIRECT_URI?.trim();
+  if (!clientId && !redirectUri) return undefined;
+  if (!clientId || !redirectUri) throw new Error("Native consent requires a client ID and exact callback URI");
+  const callback = new URL(redirectUri);
+  if (callback.origin !== "https://vertexaisearch.cloud.google.com" ||
+      callback.username || callback.password || callback.hash || callback.search || callback.pathname !== "/oauth-redirect") {
+    throw new Error("Native consent requires an exact HTTPS Google OAuth callback");
+  }
+  return { clientId, redirectUri, cleanAddressBar: env.AUVRYNT_OAUTH_NATIVE_CONSENT_CLEAN_URL === "1" };
 }
 
 function parseStaticClients(env: Record<string, string | undefined>): OAuthStaticClientConfig[] {
@@ -648,10 +662,46 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     ),
   );
 
+  const oauth = parseOAuthConfig(env, files.auth.ownerToken, files.config.blenderPythonEnabled === true);
+  if (env.AUVRYNT_OAUTH_GOOGLE_OWNER_ENABLED === "1") {
+    const external = new URL(publicBaseUrl);
+    const clientId = env.AUVRYNT_OAUTH_GOOGLE_OWNER_FOR_CLIENT?.trim();
+    const googleClientId = env.AUVRYNT_OAUTH_GOOGLE_OWNER_CLIENT_ID?.trim();
+    const googleClientSecret = env.AUVRYNT_OAUTH_GOOGLE_OWNER_CLIENT_SECRET?.trim();
+    const googleSubject = env.AUVRYNT_OAUTH_GOOGLE_OWNER_SUBJECT?.trim();
+    const scopesInput = env.AUVRYNT_OAUTH_GOOGLE_OWNER_SCOPES?.trim();
+    if (external.protocol !== "https:" || external.username || external.password || external.search || external.hash ||
+        external.pathname !== "/" || !/^[a-zA-Z0-9._-]{8,140}$/.test(clientId ?? "") ||
+        !/^[a-zA-Z0-9_-]+[.]apps[.]googleusercontent[.]com$/.test(googleClientId ?? "") ||
+        !googleClientSecret || googleClientSecret.length > 256 ||
+        !/^[a-zA-Z0-9_-]{5,255}$/.test(googleSubject ?? "") || !scopesInput) {
+      throw new Error("Google owner login requires HTTPS, an explicit confidential Auvrynt client, Google web credentials, immutable subject, and allowed scopes");
+    }
+    const scopes = parseOAuthScopes(scopesInput);
+    if (!scopes.length || scopes.some((scope) => !oauth.scopes.includes(scope))) {
+      throw new Error("Google owner login scopes must be explicitly enabled Auvrynt scopes");
+    }
+    oauth.googleOwnerLogin = { clientId: clientId!, googleClientId: googleClientId!, googleClientSecret, googleSubject: googleSubject!, origin: external.origin, scopes };
+  }
+  if (env.AUVRYNT_OAUTH_RFC9207 === "1") {
+    const issuer = new URL(publicBaseUrl);
+    if (issuer.protocol !== "https:" || issuer.username || issuer.password || issuer.search || issuer.hash) {
+      throw new Error("RFC 9207 requires an HTTPS OAuth issuer");
+    }
+    oauth.authorizationResponseIssuer = issuer.href;
+  }
+  if (env.AUVRYNT_OAUTH_NATIVE_CONSENT_ISSUER_DIAGNOSTIC === "1") {
+    if (!oauth.nativeConsentRedirect) throw new Error("Issuer diagnostic requires native consent configuration");
+    const issuer = new URL(publicBaseUrl);
+    if (issuer.protocol !== "https:" || issuer.username || issuer.password || issuer.search || issuer.hash) {
+      throw new Error("Issuer diagnostic requires an HTTPS OAuth issuer");
+    }
+    oauth.nativeConsentRedirect.authorizationResponseIssuer = issuer.href;
+  }
   return {
     host,
     port,
-    oauth: parseOAuthConfig(env, files.auth.ownerToken, files.config.blenderPythonEnabled === true),
+    oauth,
     allowedRoots: parseAllowedRoots(env.AUVRYNT_ALLOWED_ROOTS ?? files.config.allowedRoots),
     allowedHosts: parseAllowedHosts(env.AUVRYNT_ALLOWED_HOSTS, derivedAllowedHosts),
     maxSessions,
